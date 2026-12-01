@@ -356,14 +356,23 @@ LIMIT 20;
 
 -- ============================================================
 -- 5. 时间维度特征
+-- 业务时区：Asia/Shanghai
+-- 原始ts字段为毫秒级Unix时间戳
 -- ============================================================
+
+-- 规避当前环境下时间函数与聚合计算的兼容性问题
+SET hive.vectorized.execution.enabled=false;
+SET hive.vectorized.execution.reduce.enabled=false;
+
 
 -- 5.1 全周期小时访问量分布
 WITH time_profile AS (
     SELECT
         device,
-        HOUR(
-            FROM_UNIXTIME(CAST(ts / 1000 AS BIGINT))
+        CAST(
+            HOUR(
+                FROM_UTC_TIMESTAMP(ts, 'Asia/Shanghai')
+            ) AS TINYINT
         ) AS event_hour
     FROM behavior.dwd_behavior_log
 )
@@ -379,20 +388,25 @@ FROM time_profile
 GROUP BY event_hour
 ORDER BY event_hour;
 
+
 -- 5.2 每日小时级访问量统计
-WITH hourly_visits AS (
+WITH time_profile AS (
     SELECT
         dt,
-        HOUR(
-            FROM_UNIXTIME(CAST(ts / 1000 AS BIGINT))
-        ) AS event_hour,
-        COUNT(*) AS visit_count
+        CAST(
+            HOUR(
+                FROM_UTC_TIMESTAMP(ts, 'Asia/Shanghai')
+            ) AS TINYINT
+        ) AS event_hour
     FROM behavior.dwd_behavior_log
-    GROUP BY
+),
+hourly_visits AS (
+    SELECT
         dt,
-        HOUR(
-            FROM_UNIXTIME(CAST(ts / 1000 AS BIGINT))
-        )
+        event_hour,
+        COUNT(*) AS visit_count
+    FROM time_profile
+    GROUP BY dt, event_hour
 )
 SELECT
     dt,
@@ -411,11 +425,14 @@ FROM hourly_visits
 GROUP BY dt
 ORDER BY dt;
 
+
 -- 5.3 小时与网络类型访问量分布
 WITH time_profile AS (
     SELECT
-        HOUR(
-            FROM_UNIXTIME(CAST(ts / 1000 AS BIGINT))
+        CAST(
+            HOUR(
+                FROM_UTC_TIMESTAMP(ts, 'Asia/Shanghai')
+            ) AS TINYINT
         ) AS event_hour,
         type
     FROM behavior.dwd_behavior_log
@@ -433,24 +450,34 @@ FROM time_profile
 GROUP BY event_hour
 ORDER BY event_hour;
 
+
 -- 5.4 每日事件时间范围核验
 SELECT
     dt,
     MIN(ts) AS min_ts,
     MAX(ts) AS max_ts,
-    FROM_UNIXTIME(
-        CAST(MIN(ts) / 1000 AS BIGINT)
+
+    FROM_UTC_TIMESTAMP(
+        MIN(ts), 'Asia/Shanghai'
     ) AS first_event_time,
-    FROM_UNIXTIME(
-        CAST(MAX(ts) / 1000 AS BIGINT)
+
+    FROM_UTC_TIMESTAMP(
+        MAX(ts), 'Asia/Shanghai'
     ) AS last_event_time,
+
     ROUND(
         (MAX(ts) - MIN(ts)) / 3600000.0,
         4
     ) AS covered_duration_hours
+
 FROM behavior.dwd_behavior_log
 GROUP BY dt
 ORDER BY dt;
+
+
+-- 恢复当前项目的原始向量化执行配置
+SET hive.vectorized.execution.enabled=true;
+SET hive.vectorized.execution.reduce.enabled=true;
 
 -- ============================================================
 -- 6. 多维组合与聚合效果评估
