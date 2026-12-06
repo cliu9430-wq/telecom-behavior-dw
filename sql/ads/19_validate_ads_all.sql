@@ -1,7 +1,10 @@
 -- 0. 初始化执行引擎及核验日期范围
+-- 按段核验时，先完成V01和V03，再执行V02.2、V04等分项。
+-- V03须覆盖全部预期日期，且每个日期均为COMPLETE和PASS。
 SET hive.execution.engine=spark;
 SET hive.variable.substitute=true;
 
+-- 分项使用以下固定范围，须与V03的日期集合一致。
 SET hivevar:start_date=2026-11-02;
 SET hivevar:end_date=2026-11-08;
 
@@ -97,6 +100,7 @@ ORDER BY dt;
 -- ============================================================
 -- V02.2 粒度唯一性核验
 -- 核验目标：每张表的业务组合键唯一
+-- 执行前置条件：V03日期覆盖核验通过；空表不会在本项产生结果行。
 -- ============================================================
 
 -- 1. 按各表业务粒度分组，统计每个组合键的记录数
@@ -170,62 +174,78 @@ ORDER BY table_name;
 -- ============================================================
 -- V03 每日访问总量一致性核验
 -- 核验目标：六张ADS表的每日访问量均与DWS概况表一致
+-- 日期缺失时保留该日，输出已观测来源及覆盖状态并标记为 FAIL
+-- 其他分项结果需结合本项的日期覆盖状态判断
 -- ============================================================
 
--- 1. 汇总DWS基准及六张ADS表的每日访问量
-WITH daily_visits AS (
+-- 1. 使用固定七天实验日期，V03可独立执行，无需设置日期变量。
+WITH expected_dates AS (
+    SELECT STACK(
+        7,
+        '2026-11-02',
+        '2026-11-03',
+        '2026-11-04',
+        '2026-11-05',
+        '2026-11-06',
+        '2026-11-07',
+        '2026-11-08'
+    ) AS dt
+),
+
+-- 2. 汇总DWS基准及六张ADS表的每日访问量
+daily_visits AS (
     SELECT
         dt,
         'dws' AS table_name,
         SUM(visit_count) AS total_visits
     FROM behavior.dws_behavior_overview_1d
-    WHERE dt BETWEEN '${hivevar:start_date}' AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
 
     SELECT dt, 'overview', SUM(visit_count)
     FROM behavior.ads_behavior_overview_1d
-    WHERE dt BETWEEN '${hivevar:start_date}' AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
 
     SELECT dt, 'hour', SUM(visit_count)
     FROM behavior.ads_behavior_hour_1d
-    WHERE dt BETWEEN '${hivevar:start_date}' AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
 
     SELECT dt, 'city', SUM(visit_count)
     FROM behavior.ads_behavior_city_1d
-    WHERE dt BETWEEN '${hivevar:start_date}' AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
 
     SELECT dt, 'url_network', SUM(visit_count)
     FROM behavior.ads_url_network_1d
-    WHERE dt BETWEEN '${hivevar:start_date}' AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
 
     SELECT dt, 'url_terminal', SUM(visit_count)
     FROM behavior.ads_url_terminal_1d
-    WHERE dt BETWEEN '${hivevar:start_date}' AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
 
     SELECT dt, 'device', SUM(visit_count)
     FROM behavior.ads_behavior_device_1d
-    WHERE dt BETWEEN '${hivevar:start_date}' AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 ),
 
--- 2. 将各表访问量转换为列
+-- 3. 将各表访问量转换为列
 pivoted AS (
     SELECT
         dt,
@@ -235,16 +255,25 @@ pivoted AS (
         MAX(CASE WHEN table_name = 'city' THEN total_visits END) AS city_visits,
         MAX(CASE WHEN table_name = 'url_network' THEN total_visits END) AS url_network_visits,
         MAX(CASE WHEN table_name = 'url_terminal' THEN total_visits END) AS url_terminal_visits,
-        MAX(CASE WHEN table_name = 'device' THEN total_visits END) AS device_visits
+        MAX(CASE WHEN table_name = 'device' THEN total_visits END) AS device_visits,
+        SORT_ARRAY(COLLECT_SET(table_name)) AS observed_sources
     FROM daily_visits
     GROUP BY dt
 )
 
--- 3. 以上游DWS访问量为基准进行一致性判断
+-- 4. 以上游DWS访问量为基准进行一致性判断
 SELECT
-    *,
+    e.dt,
+    dws_visits,
+    overview_visits,
+    hour_visits,
+    city_visits,
+    url_network_visits,
+    url_terminal_visits,
+    device_visits,
     CASE
-        WHEN dws_visits > 0
+        WHEN SIZE(p.observed_sources) = 7
+         AND dws_visits > 0
          AND overview_visits = dws_visits
          AND hour_visits = dws_visits
          AND city_visits = dws_visits
@@ -253,14 +282,22 @@ SELECT
          AND device_visits = dws_visits
         THEN 'PASS'
         ELSE 'FAIL'
-    END AS check_result
-FROM pivoted
-ORDER BY dt;
+    END AS check_result,
+    p.observed_sources,
+    CASE
+        WHEN p.dt IS NULL THEN 'ALL_MISSING'
+        WHEN SIZE(p.observed_sources) < 7 THEN 'PARTIAL_MISSING'
+        ELSE 'COMPLETE'
+    END AS date_coverage
+FROM expected_dates e
+LEFT JOIN pivoted p ON e.dt = p.dt
+ORDER BY e.dt;
 
 
 -- ============================================================
 -- V04.1 网络类型访问量一致性核验
 -- 核验目标：概况、城市、URL网络表的分类访问量与DWS一致
+-- V04.1和V04.2均以V03日期覆盖核验通过为前置条件。
 -- ============================================================
 
 -- 1. 将各表统一为日期、来源及三类网络访问量结构

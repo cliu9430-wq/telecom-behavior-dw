@@ -2,6 +2,14 @@
 -- 文件名称：17_validate_dws_idempotency.sql
 -- 功能说明：DWS层批量幂等性核验
 -- 核验方式：完整数据快照 + 全字段双向对账
+-- 历史验证：2026-11-02至2026-11-08七天全量重跑，47,693条记录完全一致
+--
+-- 按段执行，禁止将整文件执行结果作为幂等性验证结论：
+--   1. 初始化会话并建立基线，核验基线规模。
+--   2. 执行第3节，确认重跑前结果与基线一致。
+--   3. 保留原基线，在本文件外运行同一日期范围的DWS批量ETL。
+--   4. ETL成功后重复第3节，再做第4节回归；全部通过后才清理基线。
+-- 若另开会话，只重新设置会话参数，勿重建基线。
 -- ============================================================
 
 -- 设置核验日期范围
@@ -9,11 +17,8 @@ SET hive.variable.substitute=true;
 SET hivevar:start_date=2026-11-02;
 SET hivevar:end_date=2026-11-08;
 
--- 删除原有注释乱码的空数据库
-DROP DATABASE behavior_qa RESTRICT;
-
--- 重新创建QA数据库
-CREATE DATABASE behavior_qa
+-- QA库可复用，已有对象保留
+CREATE DATABASE IF NOT EXISTS behavior_qa
 COMMENT '电信用户行为分析数仓数据质量核验库';
 
 -- 核验数据库元数据
@@ -23,6 +28,9 @@ SHOW TABLES IN behavior_qa;
 
 -- =====================================================
 -- 1. 创建重跑前的基线快照
+-- 创建前确认下列五张同名基线表均不存在。若已有基线，先确认所属批次，
+-- 暂停建表；仅在确认日期、来源及完整性一致时，继续该批次的比较。
+-- CTAS遇同名表应失败。遇任何错误立即停止，勿混用不同批次的基线。
 -- =====================================================
 
 -- 1.1 全局行为概览日汇总表
@@ -115,8 +123,9 @@ FROM behavior_qa.baseline_dws_behavior_url_network_device_1d;
 
 -- =====================================================
 -- 3. 基线快照与正式DWS表全字段精确比对
--- 重跑前：验证基线快照完整性
--- 重跑后：验证批量ETL幂等性
+-- 重跑前后各执行本节一次。每次须五张表均为PASS，且差异组、缺失及多余记录均为0。
+-- 两次比较之间，在本文件外运行 scripts/dws/dwd_to_dws_behavior.sh，
+-- 使用相同起止日期及不变的上游输入；不要重新执行第1节。
 -- =====================================================
 
 -- 3.1 全局行为概览日汇总表
@@ -539,22 +548,21 @@ FROM compared;
 
 
 -- ============================================================
--- 4. 幂等性测试基线快照清理
+-- 4. DWS层最终回归核验
+-- 在相同核验范围执行 16_validate_dws_cross_table.sql，并核对五张DWS表的分区。
+-- 每个预期日期的访问守恒结果须为PASS，其他跨表分项也须全部通过。
+-- ============================================================
+
+
+-- ============================================================
+-- 5. 幂等性测试基线快照清理（手动执行）
 -- 仅在全字段精确比较及分区回归核验全部通过后执行
 -- 保留 behavior_qa 数据库，供后续数据质量测试复用
 -- ============================================================
 
-DROP TABLE IF EXISTS
-    behavior_qa.baseline_dws_behavior_overview_1d;
-
-DROP TABLE IF EXISTS
-    behavior_qa.baseline_dws_behavior_hour_1d;
-
-DROP TABLE IF EXISTS
-    behavior_qa.baseline_dws_behavior_device_1d;
-
-DROP TABLE IF EXISTS
-    behavior_qa.baseline_dws_behavior_area_network_1d;
-
-DROP TABLE IF EXISTS
-    behavior_qa.baseline_dws_behavior_url_network_device_1d;
+-- 确认以下各表均属于本次核验后，复制并单独执行相应清理语句：
+-- DROP TABLE IF EXISTS behavior_qa.baseline_dws_behavior_overview_1d;
+-- DROP TABLE IF EXISTS behavior_qa.baseline_dws_behavior_hour_1d;
+-- DROP TABLE IF EXISTS behavior_qa.baseline_dws_behavior_device_1d;
+-- DROP TABLE IF EXISTS behavior_qa.baseline_dws_behavior_area_network_1d;
+-- DROP TABLE IF EXISTS behavior_qa.baseline_dws_behavior_url_network_device_1d;

@@ -103,7 +103,8 @@ SELECT
 FROM behavior.dwd_behavior_log
 WHERE dt = '2026-11-02';
 
--- 8. 检查时间戳长度及事件时间范围
+-- 8. 检查时间戳长度及事件时间范围（业务时区：Asia/Shanghai）
+-- 直接转换Unix毫秒，与正式DWS小时ETL及DWD质量核验的时区口径一致。
 SELECT
     COUNT(*) AS total_count,
     SUM(CASE WHEN ts IS NULL
@@ -111,20 +112,20 @@ SELECT
         THEN 1 ELSE 0 END) AS invalid_ts_length,
     MIN(ts) AS min_ts,
     MAX(ts) AS max_ts,
-    FROM_UNIXTIME(CAST(MIN(ts) / 1000 AS BIGINT)) AS min_event_time,
-    FROM_UNIXTIME(CAST(MAX(ts) / 1000 AS BIGINT)) AS max_event_time
+    FROM_UTC_TIMESTAMP(MIN(ts), 'Asia/Shanghai') AS min_event_time,
+    FROM_UTC_TIMESTAMP(MAX(ts), 'Asia/Shanghai') AS max_event_time
 FROM behavior.dwd_behavior_log
 WHERE dt = '2026-11-02';
 
 SELECT
     dt,
-    FROM_UNIXTIME(CAST(ts / 1000 AS BIGINT), 'yyyy-MM-dd') AS event_date,
+    TO_DATE(FROM_UTC_TIMESTAMP(ts, 'Asia/Shanghai')) AS event_date,
     COUNT(*) AS record_count
 FROM behavior.dwd_behavior_log
 WHERE dt = '2026-11-02'
 GROUP BY
     dt,
-    FROM_UNIXTIME(CAST(ts / 1000 AS BIGINT), 'yyyy-MM-dd');
+    TO_DATE(FROM_UTC_TIMESTAMP(ts, 'Asia/Shanghai'));
 
 
 

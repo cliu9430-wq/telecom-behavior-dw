@@ -1,6 +1,6 @@
 -- ============================================================
 -- DWD层：用户访问行为明细全量数据质量核验
--- 核验范围：全部已加载分区
+-- 核验范围：全量画像覆盖全部已加载分区，日级对账覆盖正式业务日期范围
 -- 数据规模：7个日期分区，共35000条记录
 -- ============================================================
 
@@ -17,11 +17,26 @@ SELECT
 FROM behavior.dwd_behavior_log;
 
 -- 3. 检查ODS与DWD各日期分区记录数的一致性
-WITH ods_count AS (
+-- 使用固定七天实验日期，来源扫描范围与下方日期集合保持一致。
+-- 缺失侧的计数和差值保留NULL；两侧均有记录时，差值仍为DWD减ODS。
+WITH expected_dates AS (
+    SELECT STACK(
+        7,
+        '2026-11-02',
+        '2026-11-03',
+        '2026-11-04',
+        '2026-11-05',
+        '2026-11-06',
+        '2026-11-07',
+        '2026-11-08'
+    ) AS dt
+),
+ods_count AS (
     SELECT
         dt,
         COUNT(*) AS record_count
     FROM behavior.ods_behavior_log
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 ),
 dwd_count AS (
@@ -29,18 +44,28 @@ dwd_count AS (
         dt,
         COUNT(*) AS record_count
     FROM behavior.dwd_behavior_log
+    WHERE dt BETWEEN '2026-11-02' AND '2026-11-08'
     GROUP BY dt
 )
 SELECT
-    COALESCE(o.dt, d.dt) AS dt,
-    COALESCE(o.record_count, 0) AS ods_count,
-    COALESCE(d.record_count, 0) AS dwd_count,
-    COALESCE(d.record_count, 0)
-        - COALESCE(o.record_count, 0) AS count_diff
-FROM ods_count o
-FULL OUTER JOIN dwd_count d
-    ON o.dt = d.dt
-ORDER BY dt;
+    e.dt,
+    o.record_count AS ods_count,
+    d.record_count AS dwd_count,
+    d.record_count - o.record_count AS count_diff,
+    CASE
+        WHEN o.dt IS NOT NULL AND d.dt IS NOT NULL
+         AND o.record_count = d.record_count THEN 'PASS'
+        ELSE 'FAIL'
+    END AS check_result,
+    CASE
+        WHEN o.dt IS NULL AND d.dt IS NULL THEN 'ALL_MISSING'
+        WHEN o.dt IS NULL OR d.dt IS NULL THEN 'PARTIAL_MISSING'
+        ELSE 'COMPLETE'
+    END AS date_coverage
+FROM expected_dates e
+LEFT JOIN ods_count o ON e.dt = o.dt
+LEFT JOIN dwd_count d ON e.dt = d.dt
+ORDER BY e.dt;
 
 -- 4. 检查全部业务字段的NULL值及空字符串
 SELECT
@@ -94,28 +119,36 @@ SELECT
         THEN 1 ELSE 0 END) AS inconsistent_ip_count
 FROM ip_area;
 
--- 6. 检查时间戳长度及事件日期归属
+-- 6. 检查时间戳长度及事件日期归属（业务时区：Asia/Shanghai）
+-- BIGINT事件时间戳为Unix毫秒，与DWS小时ETL使用相同的转换及向量化设置。
+SET hive.vectorized.execution.enabled=false;
+SET hive.vectorized.execution.reduce.enabled=false;
+
+WITH business_events AS (
+    SELECT
+        dt,
+        ts,
+        FROM_UTC_TIMESTAMP(ts, 'Asia/Shanghai') AS event_time
+    FROM behavior.dwd_behavior_log
+)
 SELECT
     dt,
     COUNT(*) AS record_count,
     SUM(CASE WHEN ts IS NULL
                   OR LENGTH(CAST(ts AS STRING)) <> 13
         THEN 1 ELSE 0 END) AS invalid_ts_length,
-    SUM(CASE WHEN ts IS NULL
-                  OR FROM_UNIXTIME(
-                      CAST(ts / 1000 AS BIGINT),
-                      'yyyy-MM-dd'
-                  ) <> dt
+    SUM(CASE WHEN event_time IS NULL
+                  OR dt IS NULL
+                  OR CAST(TO_DATE(event_time) AS STRING) <> dt
         THEN 1 ELSE 0 END) AS date_mismatch_count,
-    FROM_UNIXTIME(
-        CAST(MIN(ts) / 1000 AS BIGINT)
-    ) AS min_event_time,
-    FROM_UNIXTIME(
-        CAST(MAX(ts) / 1000 AS BIGINT)
-    ) AS max_event_time
-FROM behavior.dwd_behavior_log
+    MIN(event_time) AS min_event_time,
+    MAX(event_time) AS max_event_time
+FROM business_events
 GROUP BY dt
 ORDER BY dt;
+
+RESET hive.vectorized.execution.reduce.enabled;
+RESET hive.vectorized.execution.enabled;
 
 -- 7.1 检查设备类型分布
 SELECT

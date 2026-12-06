@@ -3,10 +3,10 @@
 -- 功能说明：DWS 层跨表指标一致性核验
 -- 数据来源：DWD 明细表及五张 DWS 公共汇总表
 -- 核验粒度：业务日期
--- 核验参数：start_date、end_date
+-- 核验范围：固定实验日期2026-11-02至2026-11-08
 -- ============================================================
 
--- 设置核验日期范围
+-- V02及后续分项使用以下固定范围，须与V01的日期集合一致。
 SET hive.variable.substitute=true;
 SET hivevar:start_date=2026-11-02;
 SET hivevar:end_date=2026-11-08;
@@ -18,9 +18,24 @@ SET hivevar:end_date=2026-11-08;
 --   DWD 每日访问记录数应与五张 DWS 表的每日访问总量一致
 -- 预期结果：
 --   每个业务日期各表访问总量一致，validate_result 为 PASS
+--   日期缺失时保留该日，输出已观测来源及覆盖状态并标记为 FAIL
+--   后续分项结果需结合本项的日期覆盖状态判断
 -- ============================================================
 
-WITH daily_metrics AS (
+-- 使用固定七天实验日期，V01可独立执行，无需设置日期变量。
+WITH expected_dates AS (
+    SELECT STACK(
+        7,
+        '2026-11-02',
+        '2026-11-03',
+        '2026-11-04',
+        '2026-11-05',
+        '2026-11-06',
+        '2026-11-07',
+        '2026-11-08'
+    ) AS dt
+),
+daily_metrics AS (
 
     -- DWD：直接统计访问明细记录数
     SELECT
@@ -28,8 +43,8 @@ WITH daily_metrics AS (
         'dwd' AS source_table,
         COUNT(*) AS visit_count
     FROM behavior.dwd_behavior_log
-    WHERE dt BETWEEN '${hivevar:start_date}'
-                 AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02'
+                 AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
@@ -40,8 +55,8 @@ WITH daily_metrics AS (
         'overview',
         SUM(visit_count)
     FROM behavior.dws_behavior_overview_1d
-    WHERE dt BETWEEN '${hivevar:start_date}'
-                 AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02'
+                 AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
@@ -52,8 +67,8 @@ WITH daily_metrics AS (
         'hour',
         SUM(visit_count)
     FROM behavior.dws_behavior_hour_1d
-    WHERE dt BETWEEN '${hivevar:start_date}'
-                 AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02'
+                 AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
@@ -64,8 +79,8 @@ WITH daily_metrics AS (
         'device',
         SUM(visit_count)
     FROM behavior.dws_behavior_device_1d
-    WHERE dt BETWEEN '${hivevar:start_date}'
-                 AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02'
+                 AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
@@ -76,8 +91,8 @@ WITH daily_metrics AS (
         'area_network',
         SUM(visit_count)
     FROM behavior.dws_behavior_area_network_1d
-    WHERE dt BETWEEN '${hivevar:start_date}'
-                 AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02'
+                 AND '2026-11-08'
     GROUP BY dt
 
     UNION ALL
@@ -88,8 +103,8 @@ WITH daily_metrics AS (
         'url_network_device',
         SUM(visit_count)
     FROM behavior.dws_behavior_url_network_device_1d
-    WHERE dt BETWEEN '${hivevar:start_date}'
-                 AND '${hivevar:end_date}'
+    WHERE dt BETWEEN '2026-11-02'
+                 AND '2026-11-08'
     GROUP BY dt
 ),
 
@@ -108,14 +123,15 @@ daily_comparison AS (
         MAX(CASE WHEN source_table = 'area_network'
                  THEN visit_count END) AS area_network_visits,
         MAX(CASE WHEN source_table = 'url_network_device'
-                 THEN visit_count END) AS url_network_device_visits
+                 THEN visit_count END) AS url_network_device_visits,
+        SORT_ARRAY(COLLECT_SET(source_table)) AS observed_sources
     FROM daily_metrics
     GROUP BY dt
 )
 
 -- 以 DWD 为基准进行一致性判断
 SELECT
-    dt,
+    e.dt,
     dwd_visits,
     overview_visits,
     hour_visits,
@@ -123,7 +139,8 @@ SELECT
     area_network_visits,
     url_network_device_visits,
     CASE
-        WHEN dwd_visits > 0
+        WHEN SIZE(c.observed_sources) = 6
+         AND dwd_visits > 0
          AND dwd_visits = overview_visits
          AND dwd_visits = hour_visits
          AND dwd_visits = device_visits
@@ -131,14 +148,22 @@ SELECT
          AND dwd_visits = url_network_device_visits
         THEN 'PASS'
         ELSE 'FAIL'
-    END AS validate_result
-FROM daily_comparison
-ORDER BY dt;
+    END AS validate_result,
+    c.observed_sources,
+    CASE
+        WHEN c.dt IS NULL THEN 'ALL_MISSING'
+        WHEN SIZE(c.observed_sources) < 6 THEN 'PARTIAL_MISSING'
+        ELSE 'COMPLETE'
+    END AS date_coverage
+FROM expected_dates e
+LEFT JOIN daily_comparison c ON e.dt = c.dt
+ORDER BY e.dt;
 
 
 -- ============================================================
 -- V02：网络类型访问量守恒核验
 -- V03：终端类型访问量守恒核验
+-- 执行前置条件：V01覆盖全部预期日期，且每个日期均为COMPLETE和PASS。
 --
 -- 核验目标：
 --   验证不同聚合粒度及指标存储方式下，
