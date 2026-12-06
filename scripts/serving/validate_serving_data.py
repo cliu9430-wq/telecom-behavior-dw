@@ -1,5 +1,8 @@
+"""Reconcile the fixed 2026-11-02 through 2026-11-08 serving exports."""
+
 import csv
 from collections import Counter
+from datetime import date
 from decimal import Decimal
 from itertools import chain
 from pathlib import Path
@@ -14,7 +17,7 @@ HIVE_DIR = DATA_DIR / "hive"
 MYSQL_DIR = DATA_DIR / "mysql"
 
 
-# 2. Define expected table schemas and row counts
+# 2. Define column order and expected row counts for the seven-day experiment
 TABLES = {
     "ads_behavior_overview_1d": {
         "expected_rows": 7,
@@ -172,23 +175,25 @@ def load_records(file_path, expected_columns):
         if first_row is None:
             raise ValueError(f"Empty CSV: {file_path}")
 
-        # Detect whether the CSV contains a header
+        # Only the exact schema in the expected order is accepted as a header.
         has_header = first_row == expected_columns
+        rows = reader if has_header else chain([first_row], reader)
 
-        if has_header:
-            rows = reader
+        if not has_header and len(first_row) == len(expected_columns):
+            # All serving exports end in dt. Text values in other columns
+            # can legitimately match column names, such as a host named "host".
+            raw_date = first_row[-1]
+            try:
+                valid_date = date.fromisoformat(raw_date).isoformat() == raw_date
+            except ValueError:
+                valid_date = False
 
-        else:
-            # Reject a recognizable but incorrect header
-            if set(first_row) & set(expected_columns):
+            if not valid_date:
                 raise ValueError(
-                    f"Unexpected CSV header: {file_path}\n"
-                    f"Expected: {expected_columns}\n"
-                    f"Actual: {first_row}"
+                    f"Unexpected CSV header or invalid first record: {file_path}\n"
+                    f"Expected header (in order): {expected_columns}\n"
+                    "A headerless export must end its first data record with dt as YYYY-MM-DD."
                 )
-
-            # Restore the first business record
-            rows = chain([first_row], reader)
 
         records = Counter()
 
